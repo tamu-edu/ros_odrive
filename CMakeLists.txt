@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.8)
 project(odrive_can)
 
+include(CTest)
+
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
@@ -43,6 +45,13 @@ ament_target_dependencies(odrive_can_node
 )
 
 target_compile_features(odrive_can_node PRIVATE cxx_std_20)
+
+if(BUILD_TESTING)
+  add_executable(value_access_protocol_test test/value_access_protocol_test.cpp)
+  target_include_directories(value_access_protocol_test PRIVATE include)
+  target_compile_features(value_access_protocol_test PRIVATE cxx_std_20)
+  add_test(NAME value_access_protocol_test COMMAND value_access_protocol_test)
+endif()
 
 install(
   TARGETS odrive_can_node

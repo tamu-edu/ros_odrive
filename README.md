@@ -186,9 +186,11 @@ opcode - (0 - read, 1 - write) This is functionally a boolean we use to specify 
 
 endpoint_id - This is the endpoint of the value as specified for the relevant version of the firmware. (It changes each firmware version so you should check [this list](https://docs.odriverobotics.com/releases/firmware) to find the right endpoint ids for your your version.
 
-data_type_specifier - (0 - bool, 1 - float32, 2 - uint max size of 64) This will specify the type of data that is being passed to the odrive or should be expected to be received. This is necessary otherwise our code won't know how to handle the values. 
+data_type_specifier - (0 - bool, 1 - float32, 2 - int32, 4 - uint32, 5 - uint16, 6 - uint8). CANSimple SDO values are 32 bits wide, so uint64 (specifier 3) is not supported. The ROS `uint_value` field carries integer values; int32 replies are sign-extended into it.
 
 The other parameters are just used to send or receive the values themselves. To work with ROS and C++ we had to make them separate parameters but only one should be populated at a time and it should be specified with the data_type_specifier.
+
+For write requests, the service waits for the write acknowledgement and then reads the endpoint back; the response contains the value from that read.
 
 The service name will be "access_value" combined with the odrive's namespace. E.g. "/pitch/odrv1/access_value"
 

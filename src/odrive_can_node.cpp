@@ -23,7 +23,7 @@ enum CmdId : uint32_t {
 
     // CUSTOM CODE START
     kRxSdo = 0x004, // The protocol to read/write to arbitrary parameters
-    kTxSdo = 0x005, // The protocol for when the Odrive receives a CAN response to a read request sent with RxSdo
+    kTxSdo = 0x005, // ODrive response to an RxSdo request (write acknowledgement or read value)
     kAddress = 0x006,
     // CUSTOM CODE END
 
@@ -343,7 +343,14 @@ void ODriveCanNode::recv_callback(const can_frame& frame) {
             if (!verify_length("kTxSdo", 8, frame.can_dlc)) break;
             {
             std::lock_guard<std::mutex> guard(value_access_mutex_);
-            
+            const auto response_kind = odrive_can::classify_sdo_response(
+                frame.data, frame.can_dlc, value_access_endpoint_id_, value_access_response_stage_);
+            if (response_kind == odrive_can::SdoResponseKind::write_acknowledgement) {
+                value_access_response_stage_ = odrive_can::SdoResponseStage::write_ack_received;
+                fresh_TxSdo_.notify_one();
+                break;
+            }
+            if (response_kind != odrive_can::SdoResponseKind::value) break;
 
 
             // reads in the correct datatype
@@ -366,45 +373,28 @@ void ODriveCanNode::recv_callback(const can_frame& frame) {
                 case 2: {
                     // int32
                     RCLCPP_DEBUG(rclcpp::Node::get_logger(), "read value type was int32");
-                    value_access_reponse_.uint_value   = read_le<uint64_t>(frame.data + 4);
+                    value_access_reponse_.uint_value = odrive_can::read_sdo_int32(frame.data + 4);
                     break;
 
                 }
-                // case 3: {
-                //     // uint64
-                //     RCLCPP_DEBUG(rclcpp::Node::get_logger(), "read value type was uint64");
-                //     value_access_reponse_.uint64_value   = read_le<uint64_t>(frame.data + 4);
-                //     break;
-
-                // }    
-                // case 4: {
-                //     // uint32
-                //     RCLCPP_DEBUG(rclcpp::Node::get_logger(), "read value type was uint32");
-                //     value_access_reponse_.uint32_value   = read_le<uint32_t>(frame.data + 4);
-                //     break;
-
-                // }
-                // case 5: {
-                //     // uint16
-                //     RCLCPP_DEBUG(rclcpp::Node::get_logger(), "read value type was uint16");
-                //     value_access_reponse_.uint16_value   = read_le<uint16_t>(frame.data + 4);
-                //     break;
-
-                // }
-                // case 6: {
-                //     // uint8
-                //     RCLCPP_DEBUG(rclcpp::Node::get_logger(), "read value type was uint8");
-                //     value_access_reponse_.uint8_value   = read_le<uint8_t>(frame.data + 4);
-                //     break;
-
-                // }
+                case 4: {
+                    value_access_reponse_.uint_value = read_le<uint32_t>(frame.data + 4);
+                    break;
+                }
+                case 5: {
+                    value_access_reponse_.uint_value = read_le<uint16_t>(frame.data + 4);
+                    break;
+                }
+                case 6: {
+                    value_access_reponse_.uint_value = read_le<uint8_t>(frame.data + 4);
+                    break;
+                }
                 default: 
                     RCLCPP_ERROR(rclcpp::Node::get_logger(), "unsupported data type specified: %d", value_access_datatype_specifier_);
                     return;
             }   
 
-            value_access_datatype_specifier_ = 0;
-            received_TxSdo_ = true;
+            value_access_response_stage_ = odrive_can::SdoResponseStage::read_value_received;
             fresh_TxSdo_.notify_one();
 
             }
@@ -669,7 +659,7 @@ void ODriveCanNode::reboot_message_callback(const odrive_can::msg::RebootMessage
 // }
 
 
-void ODriveCanNode::estop_service_callback(const std::shared_ptr<Estop::Request> request, std::shared_ptr<Estop::Response> response) {
+void ODriveCanNode::estop_service_callback(const std::shared_ptr<Estop::Request>, std::shared_ptr<Estop::Response> response) {
     
     
     {
@@ -693,7 +683,7 @@ void ODriveCanNode::estop_service_callback(const std::shared_ptr<Estop::Request>
         
 }
 
-void ODriveCanNode::clear_errors_service_callback(const std::shared_ptr<ClearErrors::Request> request, std::shared_ptr<ClearErrors::Response> response) {
+void ODriveCanNode::clear_errors_service_callback(const std::shared_ptr<ClearErrors::Request>, std::shared_ptr<ClearErrors::Response> response) {
     
         ClearErrors::Response current_response = ClearErrors::Response();
     
@@ -720,24 +710,36 @@ void ODriveCanNode::clear_errors_service_callback(const std::shared_ptr<ClearErr
 
 
 void ODriveCanNode::value_access_service_callback(const std::shared_ptr<ValueAccess::Request> request, std::shared_ptr<ValueAccess::Response> response) {
-    
-    
+    std::lock_guard<std::mutex> call_guard(value_access_call_mutex_);
+    if (request->opcode > 1) {
+        RCLCPP_ERROR(rclcpp::Node::get_logger(), "unsupported value access opcode: %d", request->opcode);
+        return;
+    }
+    if (!odrive_can::is_supported_sdo_data_type(request->data_type_specifier)) {
+        RCLCPP_ERROR(
+            rclcpp::Node::get_logger(),
+            "unsupported SDO data type specified: %d (CANSimple values are at most 32 bits)",
+            request->data_type_specifier);
+        return;
+    }
+
     {
         std::unique_lock<std::mutex> guard(value_access_mutex_);
         value_access_datatype_specifier_ = request->data_type_specifier;
-        
+        value_access_endpoint_id_ = request->endpoint_id;
 
         // RCLCPP_INFO(rclcpp::Node::get_logger(), "SETTING VALUE or GETTTING VALUE");
         // RCLCPP_INFO(rclcpp::Node::get_logger(), "opcode: %d", request->opcode);
         // RCLCPP_INFO(rclcpp::Node::get_logger(), "datatype specifier: %d", request->data_type_specifier);
 
-        received_TxSdo_ = false;
+        value_access_response_stage_ = odrive_can::SdoResponseStage::idle;
+        value_access_reponse_ = ValueAccess::Response();
         value_access_reponse_.opcode = request->opcode;
         value_access_reponse_.endpoint_id = request->endpoint_id;
         
 
 
-        struct can_frame frame;
+        struct can_frame frame{};
         frame.can_id = node_id_ << 5 | kRxSdo;
         {
             write_le<uint8_t>(request->opcode, frame.data);
@@ -772,13 +774,6 @@ void ODriveCanNode::value_access_service_callback(const std::shared_ptr<ValueAcc
                         break;
 
                     }
-                    case 3: {
-                        // uint64
-                        RCLCPP_DEBUG(rclcpp::Node::get_logger(), "value type was uint64");
-                        write_le<uint64_t>(request->uint_value,   frame.data + 4);
-                        break;
-
-                    }    
                     case 4: {
                         // uint32
                         RCLCPP_DEBUG(rclcpp::Node::get_logger(), "value type was uint32");
@@ -810,36 +805,35 @@ void ODriveCanNode::value_access_service_callback(const std::shared_ptr<ValueAcc
 
         }
         frame.can_dlc = 8;
-        can_intf_.send_can_frame(frame);
-
-
         if(request->opcode == 1){
-            // If the opcode was 1 then we also send out a read request to get back the value that was set
-            struct can_frame read_frame;
+            value_access_response_stage_ = odrive_can::SdoResponseStage::waiting_for_write_ack;
+            can_intf_.send_can_frame(frame);
+            fresh_TxSdo_.wait(guard, [this]() {
+                return value_access_response_stage_ == odrive_can::SdoResponseStage::write_ack_received;
+            });
+
+            can_frame read_frame{};
             read_frame.can_id = node_id_ << 5 | kRxSdo;
-        
             write_le<uint8_t>(0, read_frame.data);
             write_le<uint16_t>(request->endpoint_id, read_frame.data + 1);
-
             read_frame.can_dlc = 8;
+            value_access_response_stage_ = odrive_can::SdoResponseStage::waiting_for_read_value;
             can_intf_.send_can_frame(read_frame);
+        } else {
+            value_access_response_stage_ = odrive_can::SdoResponseStage::waiting_for_read_value;
+            can_intf_.send_can_frame(frame);
         }
-        // 
-
-        RCLCPP_INFO(rclcpp::Node::get_logger(), "END OF SETTING VALUE Request!!!");
-
         }
 
         std::unique_lock<std::mutex> guard(value_access_mutex_); //
-        auto call_time = std::chrono::steady_clock::now();
-        fresh_TxSdo_.wait(guard, [this, &call_time]() {
-            return received_TxSdo_; 
+        fresh_TxSdo_.wait(guard, [this]() {
+            return value_access_response_stage_ == odrive_can::SdoResponseStage::read_value_received;
             }); // wait for procedure_result
 
         
         *response = value_access_reponse_;
         value_access_reponse_ = ValueAccess::Response();
-        RCLCPP_INFO(rclcpp::Node::get_logger(), "Got Service response!!!");
+        value_access_response_stage_ = odrive_can::SdoResponseStage::idle;
 }
 
 
@@ -1051,7 +1045,15 @@ void ODriveCanNode::setParameter(std::string parameter_name, int parameter_endpo
     // parameter_name is a string that contains the name of the parameter that has been passed in via the launch file
     // parameter_endpoint_id is an integer that specifies the endpoint where the value should be updated
     // datatype_specifier is an uint32 that specifies what data type we are working with
-    // - (0 - bool, 1 - float32, 2 - int32, 3 - uint64, 4 - uint32, 5 - uint16, 6 - uint8)
+    // - (0 - bool, 1 - float32, 2 - int32, 4 - uint32, 5 - uint16, 6 - uint8)
+
+    if (!odrive_can::is_supported_sdo_data_type(datatype_specifier)) {
+        RCLCPP_ERROR(
+            rclcpp::Node::get_logger(),
+            "unsupported SDO data type specified: %d (CANSimple values are at most 32 bits)",
+            datatype_specifier);
+        return;
+    }
 
     switch(datatype_specifier){
 
@@ -1068,12 +1070,6 @@ void ODriveCanNode::setParameter(std::string parameter_name, int parameter_endpo
             break;
         }
         case 2: {
-            // int32
-            // RCLCPP_DEBUG(rclcpp::Node::get_logger(), "value type was int32");
-            this->declare_parameter<int>(parameter_name, 0);
-            break;
-        }
-        case 3: {
             // int32
             // RCLCPP_DEBUG(rclcpp::Node::get_logger(), "value type was int32");
             this->declare_parameter<int>(parameter_name, 0);
@@ -1115,7 +1111,7 @@ void ODriveCanNode::setParameter(std::string parameter_name, int parameter_endpo
         // RCLCPP_INFO(this->get_logger(), "%s should be loaded to be %f ",parameter_name.c_str(), endpoint_id);
         // This will set the endpoint of 139 to be the passed in value through a CAN bus message
     
-        struct can_frame frame;
+        struct can_frame frame{};
         frame.can_id = node_id_ << 5 | kRxSdo;
         {
             write_le<uint8_t>(1, frame.data);
@@ -1144,13 +1140,6 @@ void ODriveCanNode::setParameter(std::string parameter_name, int parameter_endpo
                     write_le<int32_t>(endpoint_id,   frame.data + 4);
                     break;
                 }
-                case 3: {
-                    // uint64
-                    // RCLCPP_DEBUG(rclcpp::Node::get_logger(), "value type was uint64");
-                    uint64_t endpoint_id = this->get_parameter(parameter_name).as_int();
-                    write_le<uint64_t>(endpoint_id,   frame.data + 4);
-                    break;
-                }    
                 case 4: {
                     // uint32
                     // RCLCPP_DEBUG(rclcpp::Node::get_logger(), "value type was uint32");

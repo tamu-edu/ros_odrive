@@ -15,6 +15,7 @@
 #include "odrive_can/srv/estop.hpp"
 #include "odrive_can/srv/clear_errors.hpp"
 #include "odrive_can/srv/value_access.hpp"
+#include "value_access_protocol.hpp"
 #include "odrive_can/msg/control_traj_vel_lim.hpp"
 #include "odrive_can/msg/control_traj_accel_lims.hpp"
 #include "odrive_can/msg/reboot_message.hpp"
@@ -134,11 +135,13 @@ private:
     rclcpp::Service<ClearErrors>::SharedPtr clear_errors_service_;
 
 
-    uint32_t value_access_datatype_specifier_;
+    uint32_t value_access_datatype_specifier_ = 0;
+    uint16_t value_access_endpoint_id_ = 0;
+    odrive_can::SdoResponseStage value_access_response_stage_ = odrive_can::SdoResponseStage::idle;
     ValueAccess::Response value_access_reponse_;
     std::condition_variable fresh_TxSdo_;
-    bool received_TxSdo_;
     std::mutex value_access_mutex_;
+    std::mutex value_access_call_mutex_;
     rclcpp::Service<ValueAccess>::SharedPtr value_access_service_;
    
 
