@@ -43,7 +43,10 @@ uint8 axis_state
 uint8 procedure_result  
 bool trajectory_done_flag  
 float32 electrical_power  
-float32 mechanical_power
+float32 mechanical_power  
+uint32 detailed_disarm_reason
+
+detailed_disarm_reason is read from endpoint 242 with an SDO read each time the message is published, so it lags the other fields by one publish.
 
 
 This is a message that will be published from the Odrive consistently when data is available. 
