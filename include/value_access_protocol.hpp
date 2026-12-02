@@ -33,8 +33,10 @@ inline SdoResponseKind classify_sdo_response(
     const unsigned char* data,
     uint8_t data_length,
     uint16_t expected_endpoint_id,
-    SdoResponseStage stage) {
-    if (data_length != 8 || read_le<uint16_t>(data + 1) != expected_endpoint_id) {
+    SdoResponseStage stage,
+    uint32_t data_type) {
+    if (data_length < 4 || data_length > 8 ||
+        read_le<uint16_t>(data + 1) != expected_endpoint_id) {
         return SdoResponseKind::ignore;
     }
 
@@ -42,7 +44,26 @@ inline SdoResponseKind classify_sdo_response(
         return SdoResponseKind::write_acknowledgement;
     }
     if (stage == SdoResponseStage::waiting_for_read_value) {
-        return SdoResponseKind::value;
+        uint8_t value_length;
+        switch (data_type) {
+            case 0:
+            case 6:
+                value_length = 1;
+                break;
+            case 5:
+                value_length = 2;
+                break;
+            case 1:
+            case 2:
+            case 4:
+                value_length = 4;
+                break;
+            default:
+                return SdoResponseKind::ignore;
+        }
+        if (data_length >= 4 + value_length) {
+            return SdoResponseKind::value;
+        }
     }
     return SdoResponseKind::ignore;
 }

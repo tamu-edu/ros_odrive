@@ -175,6 +175,8 @@ uint16 endpoint_id
 bool bool_value  
 float32 float_value  
 uint64 uint_value  
+bool success\
+string message
 
 This is a service that will be sent to the Odrive and the Odrive will send a response back to the client.
 
@@ -191,6 +193,12 @@ data_type_specifier - (0 - bool, 1 - float32, 2 - int32, 4 - uint32, 5 - uint16,
 The other parameters are just used to send or receive the values themselves. To work with ROS and C++ we had to make them separate parameters but only one should be populated at a time and it should be specified with the data_type_specifier.
 
 For write requests, the service waits for the write acknowledgement and then reads the endpoint back; the response contains the value from that read.
+
+Each CAN response stage has a one-second timeout. Invalid requests, send failures, and timeouts return `success: false` with an explanation in `message`, and release the ROS executor so subsequent callbacks can run. Check `success` before using the returned value. A write may have taken effect even if its acknowledgement or readback times out; a timeout does not roll it back. Write acknowledgements require firmware 0.6.11 or newer.
+
+TxSdo frames are checked against the endpoint and required payload width: four header bytes for acknowledgements, plus one, two, or four value bytes for reads. Padded eight-byte frames are also accepted.
+
+The `success` and `message` response fields change the ROS service interface. Rebuild and restart both the node and all ValueAccess clients, and source the rebuilt workspace before calling the service.
 
 The service name will be "access_value" combined with the odrive's namespace. E.g. "/pitch/odrv1/access_value"
 
