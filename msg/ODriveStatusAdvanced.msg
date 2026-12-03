@@ -4,6 +4,8 @@ float32 fet_temperature
 float32 motor_temperature
 uint32 active_errors
 uint32 disarm_reason
+uint32 detailed_disarm_reason
+bool detailed_disarm_reason_valid
 float32 pos_estimate
 float32 vel_estimate
 float32 torque_target

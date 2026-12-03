@@ -32,6 +32,8 @@ float32 fet_temperature
 float32 motor_temperature  
 uint32 active_errors  
 uint32 disarm_reason  
+uint32 detailed_disarm_reason\
+bool detailed_disarm_reason_valid\
 float32 pos_estimate  
 float32 vel_estimate  
 float32 torque_target  
@@ -43,10 +45,13 @@ uint8 axis_state
 uint8 procedure_result  
 bool trajectory_done_flag  
 float32 electrical_power  
-float32 mechanical_power  
-uint32 detailed_disarm_reason
+float32 mechanical_power
 
-detailed_disarm_reason is read from endpoint 242 with an SDO read each time the message is published, so it lags the other fields by one publish.
+`detailed_disarm_reason` is read asynchronously from endpoint 242 after advanced status publications, at most ten times per second. Polling is enabled only when the drive reports ODrive Pro v4.4-58V hardware and firmware 0.6.12 (including 0.6.12-1); other hardware or firmware is not supported. `detailed_disarm_reason_valid` is true only when a matching response was received within the previous second. A false validity flag means the value may be initial or stale; it does not mean the drive has no error. A missing reply is logged and polling is retried. Polling is paused while a ValueAccess request is in progress.
+
+ODrive firmware currently implements detailed disarm information only for `MISSING_ESTIMATE`; other disarm reasons can report zero even after a successful read. `clear_errors()` clears `disarm_reason`, so inspect the status before clearing errors. Firmware 0.6.12 can drop CAN responses under load; [0.6.12-1 fixes this issue](https://docs.odriverobotics.com/v/0.6.12/changelog.html).
+
+The node requests `Get_Version` once per second after advanced status publications until it receives a reply. If it receives no version, detailed-disarm polling remains disabled; check CAN traffic and the drive firmware. An unsupported version is logged and also leaves polling disabled. Rebuild and restart all ODriveStatusAdvanced subscribers when updating this message interface.
 
 
 This is a message that will be published from the Odrive consistently when data is available. 

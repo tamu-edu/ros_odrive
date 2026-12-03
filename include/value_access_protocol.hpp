@@ -2,6 +2,7 @@
 #define VALUE_ACCESS_PROTOCOL_HPP
 
 #include "byte_swap.hpp"
+#include <chrono>
 #include <cstdint>
 
 namespace odrive_can {
@@ -19,6 +20,49 @@ enum class SdoResponseKind {
     write_acknowledgement,
     value
 };
+
+// All state transitions must be protected by the node's value_access_mutex_.
+class SdoPollState {
+public:
+    using TimePoint = std::chrono::steady_clock::time_point;
+
+    bool try_start_poll() {
+        if (access_in_progress_ || poll_pending_) return false;
+        poll_pending_ = true;
+        return true;
+    }
+
+    void finish_poll() { poll_pending_ = false; }
+    void record_response(TimePoint now) {
+        poll_pending_ = false;
+        last_response_ = now;
+        has_response_ = true;
+    }
+    bool response_is_fresh(TimePoint now, std::chrono::steady_clock::duration max_age) const {
+        return has_response_ && now >= last_response_ && now - last_response_ <= max_age;
+    }
+    bool poll_pending() const { return poll_pending_; }
+    void begin_access() { access_in_progress_ = true; }
+    void finish_access() { access_in_progress_ = false; }
+
+    bool expire_poll() {
+        if (!poll_pending_ || access_in_progress_) return false;
+        poll_pending_ = false;
+        return true;
+    }
+
+private:
+    bool poll_pending_ = false;
+    bool access_in_progress_ = false;
+    bool has_response_ = false;
+    TimePoint last_response_{};
+};
+
+inline bool supports_detailed_disarm_reason(const unsigned char* data, uint8_t data_length) {
+    return data_length == 8 &&
+           data[1] == 4 && data[2] == 4 && data[3] == 58 &&
+           data[4] == 0 && data[5] == 6 && data[6] == 12;
+}
 
 inline bool is_supported_sdo_data_type(uint32_t data_type) {
     return data_type == 0 || data_type == 1 || data_type == 2 ||

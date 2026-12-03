@@ -25,6 +25,7 @@
 
 #include <mutex>
 #include <condition_variable>
+#include <chrono>
 #include <array>
 #include <algorithm>
 #include <linux/can.h>
@@ -142,6 +143,11 @@ private:
     std::condition_variable fresh_TxSdo_;
     std::mutex value_access_mutex_;
     std::mutex value_access_call_mutex_;
+    odrive_can::SdoPollState detailed_disarm_poll_;
+    std::chrono::steady_clock::time_point detailed_disarm_poll_time_;
+    bool detailed_disarm_version_received_ = false;
+    bool detailed_disarm_supported_ = false;
+    std::chrono::steady_clock::time_point detailed_disarm_version_request_time_{};
     rclcpp::Service<ValueAccess>::SharedPtr value_access_service_;
    
 

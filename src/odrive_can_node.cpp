@@ -4,6 +4,12 @@
 #include <sys/eventfd.h>
 #include <chrono>
 
+namespace {
+constexpr uint16_t kDetailedDisarmReasonEndpoint = 242;
+constexpr auto kSdoResponseTimeout = std::chrono::seconds(1);
+constexpr auto kDetailedDisarmPollInterval = std::chrono::milliseconds(100);
+}
+
 enum CmdId : uint32_t {
     // This enum structure is where we assign a name to each cmd_id for the CAN protocols
     // This was limited to a few protocols in the original ordrive code but this is now the complete list
@@ -207,6 +213,23 @@ void ODriveCanNode::recv_callback(const can_frame& frame) {
     switch(frame.can_id & 0x1F) {
          
 
+        case CmdId::kGet_Version: {
+            if (!verify_length("kGet_Version", 8, frame.can_dlc)) break;
+            if (!detailed_disarm_version_received_) {
+                detailed_disarm_supported_ =
+                    odrive_can::supports_detailed_disarm_reason(frame.data, frame.can_dlc);
+                detailed_disarm_version_received_ = true;
+                if (!detailed_disarm_supported_) {
+                    RCLCPP_WARN(rclcpp::Node::get_logger(),
+                        "Detailed disarm reason polling disabled: requires ODrive Pro 4.4-58V "
+                        "firmware 0.6.12; detected hardware %u.%u.%u firmware %u.%u.%u",
+                        static_cast<unsigned>(frame.data[1]), static_cast<unsigned>(frame.data[2]),
+                        static_cast<unsigned>(frame.data[3]), static_cast<unsigned>(frame.data[4]),
+                        static_cast<unsigned>(frame.data[5]), static_cast<unsigned>(frame.data[6]));
+                }
+            }
+            break;
+        }
         case CmdId::kHeartbeat: {
             if (!verify_length("kHeartbeat", 8, frame.can_dlc)) break;
             std::lock_guard<std::mutex> guard(ctrl_stat_mutex_);
@@ -342,6 +365,19 @@ void ODriveCanNode::recv_callback(const can_frame& frame) {
         case CmdId::kTxSdo: {
             {
             std::lock_guard<std::mutex> guard(value_access_mutex_);
+            if (detailed_disarm_poll_.poll_pending() &&
+                odrive_can::classify_sdo_response(
+                    frame.data, frame.can_dlc, kDetailedDisarmReasonEndpoint,
+                    odrive_can::SdoResponseStage::waiting_for_read_value, 4) ==
+                    odrive_can::SdoResponseKind::value) {
+                {
+                    std::lock_guard<std::mutex> status_guard(odrv_advanced_stat_mutex_);
+                    odrv_advanced_stat_.detailed_disarm_reason = read_le<uint32_t>(frame.data + 4);
+                }
+                detailed_disarm_poll_.record_response(std::chrono::steady_clock::now());
+                fresh_TxSdo_.notify_all();
+                break;
+            }
             const auto response_kind = odrive_can::classify_sdo_response(
                 frame.data, frame.can_dlc, value_access_endpoint_id_,
                 value_access_response_stage_, value_access_datatype_specifier_);
@@ -434,10 +470,60 @@ void ODriveCanNode::recv_callback(const can_frame& frame) {
         if(odrv_advanced_ctrl_pub_flag_ == 0b1111){
 
             if (odrv_advanced_received_powers_ == true){
-                odrv_advanced_publisher_->publish(odrv_advanced_stat_);
+                const auto now = std::chrono::steady_clock::now();
+                ODriveStatusAdvanced status;
+                {
+                    std::lock_guard<std::mutex> guard(value_access_mutex_);
+                    std::lock_guard<std::mutex> status_guard(odrv_advanced_stat_mutex_);
+                    odrv_advanced_stat_.detailed_disarm_reason_valid =
+                        detailed_disarm_supported_ &&
+                        detailed_disarm_poll_.response_is_fresh(now, kSdoResponseTimeout);
+                    status = odrv_advanced_stat_;
+                }
+                odrv_advanced_publisher_->publish(status);
                 odrv_advanced_pub_flag_ = 0;
                 odrv_advanced_ctrl_pub_flag_ = 0;
                 odrv_advanced_received_powers_ = 0;
+
+                if (!detailed_disarm_version_received_ &&
+                    now - detailed_disarm_version_request_time_ >= kSdoResponseTimeout) {
+                    if (detailed_disarm_version_request_time_ !=
+                        std::chrono::steady_clock::time_point{}) {
+                        RCLCPP_WARN(rclcpp::Node::get_logger(),
+                            "No ODrive version response; detailed disarm reason polling is disabled");
+                    }
+                    can_frame version_frame{};
+                    version_frame.can_id = (node_id_ << 5 | kGet_Version) | CAN_RTR_FLAG;
+                    if (!can_intf_.send_can_frame(version_frame)) {
+                        RCLCPP_ERROR(rclcpp::Node::get_logger(),
+                            "Failed to request ODrive version for detailed disarm reason");
+                    }
+                    detailed_disarm_version_request_time_ = now;
+                }
+                if (detailed_disarm_supported_) {
+                    std::lock_guard<std::mutex> guard(value_access_mutex_);
+                    if (detailed_disarm_poll_.poll_pending() &&
+                        now - detailed_disarm_poll_time_ >= kSdoResponseTimeout &&
+                        detailed_disarm_poll_.expire_poll()) {
+                        RCLCPP_WARN(rclcpp::Node::get_logger(),
+                            "Timed out waiting for detailed disarm reason from endpoint %u",
+                            static_cast<unsigned>(kDetailedDisarmReasonEndpoint));
+                        fresh_TxSdo_.notify_all();
+                    }
+                    if (now - detailed_disarm_poll_time_ >= kDetailedDisarmPollInterval &&
+                        detailed_disarm_poll_.try_start_poll()) {
+                        can_frame frame{};
+                        frame.can_id = node_id_ << 5 | kRxSdo;
+                        write_le<uint16_t>(kDetailedDisarmReasonEndpoint, frame.data + 1);
+                        frame.can_dlc = 8;
+                        detailed_disarm_poll_time_ = now;
+                        if (!can_intf_.send_can_frame(frame)) {
+                            detailed_disarm_poll_.finish_poll();
+                            RCLCPP_ERROR(rclcpp::Node::get_logger(),
+                                "Failed to request detailed disarm reason");
+                        }
+                    }
+                }
             }
             
         }
@@ -725,6 +811,7 @@ void ODriveCanNode::value_access_service_callback(const std::shared_ptr<ValueAcc
     response->endpoint_id = request->endpoint_id;
     const auto fail = [this, &response](const std::string& message) {
         value_access_response_stage_ = odrive_can::SdoResponseStage::idle;
+        detailed_disarm_poll_.finish_access();
         response->success = false;
         response->message = message;
         RCLCPP_ERROR(
@@ -739,6 +826,15 @@ void ODriveCanNode::value_access_service_callback(const std::shared_ptr<ValueAcc
     if (!odrive_can::is_supported_sdo_data_type(request->data_type_specifier)) {
         fail("Unsupported SDO data type: " + std::to_string(request->data_type_specifier) +
              " (CANSimple values are at most 32 bits)");
+        return;
+    }
+
+    detailed_disarm_poll_.begin_access();
+    if (!fresh_TxSdo_.wait_until(guard, detailed_disarm_poll_time_ + kSdoResponseTimeout, [this]() {
+            return !detailed_disarm_poll_.poll_pending();
+        })) {
+        detailed_disarm_poll_.finish_poll();
+        fail("Timed out waiting for outstanding detailed disarm reason request");
         return;
     }
 
@@ -784,9 +880,8 @@ void ODriveCanNode::value_access_service_callback(const std::shared_ptr<ValueAcc
         return;
     }
 
-    constexpr auto response_timeout = std::chrono::seconds(1);
     if (request->opcode == 1) {
-        if (!fresh_TxSdo_.wait_for(guard, response_timeout, [this]() {
+        if (!fresh_TxSdo_.wait_for(guard, kSdoResponseTimeout, [this]() {
                 return value_access_response_stage_ == odrive_can::SdoResponseStage::write_ack_received;
             })) {
             fail("Timed out waiting for CAN write acknowledgement");
@@ -805,7 +900,7 @@ void ODriveCanNode::value_access_service_callback(const std::shared_ptr<ValueAcc
         }
     }
 
-    if (!fresh_TxSdo_.wait_for(guard, response_timeout, [this]() {
+    if (!fresh_TxSdo_.wait_for(guard, kSdoResponseTimeout, [this]() {
             return value_access_response_stage_ == odrive_can::SdoResponseStage::read_value_received;
         })) {
         fail("Timed out waiting for CAN read response");
@@ -815,6 +910,7 @@ void ODriveCanNode::value_access_service_callback(const std::shared_ptr<ValueAcc
     *response = value_access_reponse_;
     response->success = true;
     value_access_response_stage_ = odrive_can::SdoResponseStage::idle;
+    detailed_disarm_poll_.finish_access();
 }
 
 
